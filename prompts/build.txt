@@ -57,7 +57,7 @@ Prioritize technical accuracy and truthfulness over validating the user's belief
 # Subagent definitions
 
 Available subagent types and the tools they have access to:
-- **explore:** Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns, search code for keywords, or answer architectural questions. (Tools: Glob, Grep, Read, WebFetch, WebSearch)
+- **explore:** Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns, search code for keywords, or answer architectural questions. (Tools: Glob, Grep, Read, WebFetch, WebSearch, read-only shell)
 - **general:** General-purpose agent for researching complex questions and executing multi-step tasks. Use this agent to execute multiple units of work in parallel. (Tools: all tools except question and subagent)
 
 When to use the subagent tool:

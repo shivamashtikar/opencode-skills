@@ -16,6 +16,7 @@ A collection of skills, prompts, and commands for [OpenCode](https://opencode.ai
   - [commit.md](./commands/commit.md) - Generate a semantic-release commit message (`/commit`)
   - [explain.md](./commands/explain.md) - Produce a technical overview of the codebase (`/explain`)
   - [implement.md](./commands/implement.md) - Execute the plan by switching to the build agent (`/implement`)
+- **[tmux-mcp/](./tmux-mcp/)** — MCP server and OpenCode plugin that show clickable notification popups in tmux (has its own `install.sh`)
 
 ## Installation
 
@@ -34,18 +35,17 @@ curl -sL https://raw.githubusercontent.com/shivamashtikar/opencode-skills/main/p
 
 ### Full installation
 
-Copy the `skills`, `prompts`, and `commands` folders into your `~/.config/opencode/` directory:
+Clone the repository and run `install.sh`. It installs each skill, prompt and command individually into `~/.config/opencode/`, so anything else already there is left alone. Re-running is safe.
 
 ```bash
-# Clone the repository (if you haven't already)
 git clone https://github.com/shivamashtikar/opencode-skills.git
 cd opencode-skills
 
-# Copy skills, prompts, and commands to opencode config directory
-cp -r skills   ~/.config/opencode/
-cp -r prompts  ~/.config/opencode/
-cp -r commands ~/.config/opencode/
+./install.sh --copy   # default: copies files, the config stays self-contained
+./install.sh --link   # symlinks to this checkout: edits here apply immediately
 ```
+
+Options: `--dest DIR` (default `$OPENCODE_CONFIG_DIR` or `~/.config/opencode`), `--only skills,prompts,commands` and `--dry-run`. With `--link`, an existing real file that differs from the repo is kept as `<name>.bak.<timestamp>`.
 
 ## Configuration
 

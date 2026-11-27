@@ -1,1 +1,8 @@
 .opencode
+local/
+sarvam/
+opencode/
+.DS_Store
+*.zip
+node_modules/
+__pycache__/

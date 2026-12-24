@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Control Claude's spoken summaries (see speak-summary.sh). Also used by the tts-panel buttons.
+#   tts pause          freeze the current speech mid-sentence
+#   tts resume         continue from where it froze
+#   tts next           stop the current summary (all its chunks); the next queued one (if any) starts
+#   tts skip <session> drop one queued summary
+#   tts clear          drop all queued summaries (current keeps speaking)
+#   tts stop           stop current AND clear the queue (future summaries still play)
+#   tts mute           "on a call": stop everything now and stay silent until unmute
+#   tts unmute         allow speech again
+#   tts status         show what is going on
+flag="$HOME/.claude/tts-off"
+state="$HOME/.claude/tts-state"
+cur="$state/current.json"
+qdir="$state/queue"
+
+cur_pid() { [ -f "$cur" ] && jq -r '.pid // empty' "$cur" 2>/dev/null; }          # the player (say)
+cur_worker() { [ -f "$cur" ] && jq -r '.workerPid // empty' "$cur" 2>/dev/null; }  # the hook worker
+
+# Signal the player recorded in the state file; fall back to any `say` process.
+sig_player() {
+  local pid; pid="$(cur_pid)"
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "-$1" "$pid" 2>/dev/null; return; fi
+  [ -f "$cur" ] && return 0   # a summary is active but between chunks: nothing to signal right now
+  pkill "-$1" -x say 2>/dev/null
+}
+
+clear_queue() { rm -f "$qdir"/*.json 2>/dev/null; }
+
+stop_current() {
+  sig_player CONT   # a frozen process ignores TERM until resumed
+  sig_player TERM
+}
+
+kill_all() {
+  local pid; pid="$(cur_pid)"   # read it first: killing the worker deletes current.json
+  clear_queue
+  pkill -f 'hooks/speak-summary.sh' 2>/dev/null  # workers first, so nothing starts next
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill -CONT "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null
+  else
+    pkill -CONT -x say 2>/dev/null; pkill -TERM -x say 2>/dev/null
+  fi
+  rm -f "${TMPDIR:-/tmp}/claude-tts.lock" "$cur" "$state/paused" "$state"/skip.*
+}
+
+# Stop the whole current summary (all remaining chunks), not just the chunk being spoken.
+# The worker checks for skip.<its pid> between chunks and ends; the next queued summary starts.
+next_summary() {
+  local w; w="$(cur_worker)"
+  [ -n "$w" ] && touch "$state/skip.$w"
+  rm -f "$state/paused"
+  stop_current
+}
+
+case "${1:-status}" in
+  # The flag also holds the worker back in the gap between chunks, when no player is running.
+  pause)  if [ -f "$cur" ]; then touch "$state/paused"; sig_player STOP; echo "paused"; else echo "nothing is speaking"; fi ;;
+  resume) rm -f "$state/paused"; sig_player CONT; echo "resumed" ;;
+  next)   next_summary; echo "stopped current summary" ;;
+  skip)   [ -n "${2:-}" ] && rm -f "$qdir"/*-"$2".json && echo "skipped" || echo "usage: tts skip <session>" ;;
+  clear)  clear_queue; echo "queue cleared" ;;
+  stop)   kill_all; echo "stopped (queue cleared)" ;;
+  mute)   touch "$flag"; kill_all; echo "muted" ;;
+  unmute) rm -f "$flag"; echo "unmuted" ;;
+  status)
+    [ -e "$flag" ] && echo "muted" || echo "unmuted"
+    pid="$(cur_pid)"; wpid="$(cur_worker)"
+    if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+      s="yes"
+      [ -e "$state/paused" ] && s="paused"
+      [ -n "$pid" ] && [ "$(ps -o state= -p "$pid" 2>/dev/null | cut -c1)" = "T" ] && s="paused"
+      echo "speaking: $s  [$(jq -r '.title // .project' "$cur")]  chunk $(jq -r '"\(.chunk)/\(.chunks)"' "$cur")"
+    elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      echo "speaking: yes  [$(jq -r '.title // .project' "$cur")]"
+    elif pgrep -x say >/dev/null; then
+      echo "speaking: yes (no state file)"
+    else
+      echo "speaking: no"
+    fi
+    n="$(ls "$qdir"/*.json 2>/dev/null | wc -l | tr -d ' ')"
+    echo "queued: $n"
+    for f in "$qdir"/*.json; do [ -e "$f" ] && echo "  - $(jq -r '.title // .project' "$f")"; done ;;
+  *) sed -n '2,12p' "$0"; exit 1 ;;
+esac

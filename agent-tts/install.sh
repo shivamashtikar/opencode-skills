@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Install the spoken-summary hook into ~/.claude/hooks. Does NOT edit any settings file: register
-# the hook yourself (see README.md). Safe to re-run.
+# Install the spoken-summary hook (plus the tts-relay.app launcher) into ~/.claude/hooks
+# and the OpenCode plugin into ~/.config/opencode/plugins/agent-tts. Does NOT edit any
+# settings file: register the hook yourself (see README.md). Safe to re-run.
 #   ./install.sh [--copy|--link] [--no-build] [--dry-run]
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
 DEST="$HOME/.claude/hooks"   # fixed: the scripts look for each other here
+OCDEST="$HOME/.config/opencode/plugins/agent-tts"   # OpenCode plugin (server part)
 MODE=copy
 BUILD=1
 DRY=0
@@ -25,7 +27,7 @@ FILES="speak-summary.sh tts tts-panel/main.swift tts-panel/build.sh tts-split/ma
 
 # Put one file in place. A differing file already there is kept as <name>.bak.<timestamp>.
 put() {
-  local src="$SRC/$1" dst="$DEST/$1"
+  local src="$1" dst="$2"
   if [ "$MODE" = link ] && [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ]; then return 0; fi
   if [ "$MODE" = copy ] && [ ! -L "$dst" ] && [ -f "$dst" ] && cmp -s "$src" "$dst"; then return 0; fi
   if [ "$DRY" = 1 ]; then echo "would $MODE: $dst"; return 0; fi
@@ -39,7 +41,10 @@ put() {
   echo "$MODE: $dst"
 }
 
-for f in $FILES; do put "$f"; done
+for f in $FILES; do put "$SRC/$f" "$DEST/$f"; done
+put "$SRC/opencode-plugin/index.js" "$OCDEST/index.js"
+put "$SRC/tts-relay.app/Contents/MacOS/tts-relay" "$DEST/tts-relay.app/Contents/MacOS/tts-relay"
+put "$SRC/tts-relay.app/Contents/Info.plist" "$DEST/tts-relay.app/Contents/Info.plist"
 
 [ "$DRY" = 1 ] && exit 0
 
@@ -57,4 +62,4 @@ for tool in say jq perl; do
   command -v "$tool" >/dev/null 2>&1 || echo "warning: '$tool' is missing; the hook will not work without it"
 done
 
-echo "done. Next: register the hook and add the CLAUDE.md rule (see $SRC/README.md)."
+echo "done. Next: register the hook / plugin and add the marker rule (see $SRC/README.md)."

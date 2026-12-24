@@ -3,6 +3,12 @@
 # No marker in the reply -> silent. The rule that makes Claude write the marker lives in
 # ~/.claude/CLAUDE.md.
 #
+# Also the OpenCode target: the plugin at ~/.config/opencode/plugins/agent-tts watches
+# session.execution.succeeded, writes the payload ("app":"opencode") to a temp file and
+# hands it to ~/.claude/hooks/tts-relay.app, which pipes it here from the GUI login
+# session — the OpenCode server runs in launchd's Background domain, where `say`
+# silently no-ops, so its plugins cannot speak directly.
+#
 # Parallel sessions take turns (one voice at a time, first come first served). A newer reply
 # from the SAME session replaces that session's older one, whether it is speaking or waiting.
 # The summary is prefixed with the project folder name ("In billing.") so you know who is talking.
@@ -12,6 +18,9 @@
 #   stop now:  pkill -x say   (the next queued summary then starts)
 # Optional env: SAY_VOICE (e.g. Rishi), SAY_RATE (words per minute),
 #               TTS_MAX_CHARS (default 1500), TTS_PREFIX=0 (no project prefix)
+#   OpenCode sends these as payload fields instead (say_voice, say_rate, tts_max_chars,
+#   tts_prefix) because the relayed process does not inherit the server's environment;
+#   an environment value set at speak time still wins.
 #
 # Visible state (read by the floating panel ~/.claude/hooks/tts-panel and by ~/.claude/hooks/tts):
 #   ~/.claude/tts-state/current.json        who is speaking now + the player's pid
@@ -190,15 +199,27 @@ MAX_CHARS="${TTS_MAX_CHARS:-1500}"
 
 input="$(cat)"
 
-# Which agent app sent this? Claude Code: snake_case + session_id. Grok Build: camelCase
-# (sessionId, lastAssistantMessage). Cursor: conversation_id; its `stop` has no message text (only
-# transcript_path, null in the newer Agent Host runtime), its `afterAgentResponse` has `text`.
+# Which agent app sent this? OpenCode: explicit "app":"opencode" (payload built by the OpenCode
+# plugin, which also passes the session title in `.title`). Claude Code: snake_case + session_id.
+# Grok Build: camelCase (sessionId, lastAssistantMessage). Cursor: conversation_id; its `stop`
+# has no message text (only transcript_path, null in the newer Agent Host runtime), its
+# `afterAgentResponse` has `text`.
 agent="Claude"
-if [ -n "$(printf '%s' "$input" | jq -r '.conversation_id // empty')" ]; then agent="Cursor"
+if [ "$(printf '%s' "$input" | jq -r '.app // empty')" = "opencode" ]; then agent="OpenCode"
+elif [ -n "$(printf '%s' "$input" | jq -r '.conversation_id // empty')" ]; then agent="Cursor"
 elif [ -z "$(printf '%s' "$input" | jq -r '.session_id // empty')" ] \
   && [ -n "$(printf '%s' "$input" | jq -r '.sessionId // empty')" ]; then agent="Grok"; fi
 
 event="$(printf '%s' "$input" | jq -r '.hook_event_name // empty')"
+
+# Per-call tuning from the payload: the OpenCode relay runs in the GUI login session and
+# cannot inherit the sending process's environment, so voice/rate/limits ride in the JSON.
+# Empty fields keep the environment defaults; the environment still wins when set.
+[ -z "${SAY_VOICE:-}" ] && SAY_VOICE="$(printf '%s' "$input" | jq -r '.say_voice // empty')"
+[ -z "${SAY_RATE:-}" ] && SAY_RATE="$(printf '%s' "$input" | jq -r '.say_rate // empty')"
+[ -z "${TTS_PREFIX:-}" ] && TTS_PREFIX="$(printf '%s' "$input" | jq -r '.tts_prefix // empty')"
+tmc="$(printf '%s' "$input" | jq -r '.tts_max_chars // empty')"
+[ -z "${TTS_MAX_CHARS:-}" ] && [ -n "$tmc" ] && MAX_CHARS="$tmc"
 
 # Opt-in payload capture for debugging a new app: touch ~/.claude/tts-debug
 suffix=""
@@ -269,7 +290,10 @@ fi
 # app keeps in ~/.claude/sessions, else the folder name.
 transcript="$(printf '%s' "$input" | jq -r '.transcript_path // empty')"
 title=""
-if [ -n "$transcript" ] && [ -f "$transcript" ]; then
+if [ "$agent" = "OpenCode" ]; then
+  title="$(printf '%s' "$input" | jq -r '.title // empty')"
+fi
+if [ -z "$title" ] && [ -n "$transcript" ] && [ -f "$transcript" ]; then
   title="$(grep -a '"type":"custom-title"' "$transcript" 2>/dev/null | tail -1 | jq -r '.customTitle // empty' 2>/dev/null)"
 fi
 if [ -z "$title" ]; then

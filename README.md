@@ -17,7 +17,7 @@ A collection of skills, prompts, and commands for [OpenCode](https://opencode.ai
   - [explain.md](./commands/explain.md) - Produce a technical overview of the codebase (`/explain`)
   - [implement.md](./commands/implement.md) - Execute the plan by switching to the build agent (`/implement`)
 - **[tmux-mcp/](./tmux-mcp/)** — MCP server and OpenCode plugin that show clickable notification popups in tmux (has its own `install.sh`)
-- **[agent-tts/](./agent-tts/)** — Hook that reads an agent's `🔊 Spoken:` summary aloud on macOS, with a popup to pause or mute it, for Claude Code, Cursor and Grok Build (has its own `install.sh`)
+- **[agent-tts/](./agent-tts/)** — Hook that reads an agent's `🔊 Spoken:` summary aloud on macOS, with a popup to pause or mute it, for Claude Code, Cursor, Grok Build and OpenCode (has its own `install.sh`)
 
 ## Installation
 

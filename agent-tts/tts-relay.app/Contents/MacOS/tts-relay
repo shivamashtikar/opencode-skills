@@ -1,0 +1,22 @@
+#!/bin/bash
+# tts-relay — pipe one agent-tts payload into speak-summary.sh.
+#
+# Launched via `open` (see the OpenCode plugin) so it runs in the user's GUI login
+# session (launchd's Aqua domain), where `say` and the popup panel actually work.
+# The OpenCode server and everything it spawns live in launchd's Background domain,
+# where `say` silently no-ops (rc=0, no audio) and no panel can show.
+#
+#   usage: open -n .../tts-relay.app --args /path/to/payload.json
+# The payload file is deleted after piping. Voice/rate tuning rides inside the JSON
+# (say_voice etc.); speak-summary.sh reads it from there.
+set -u
+HOOK="$HOME/.claude/hooks/speak-summary.sh"
+
+# LaunchServices gives us the login session's PATH; make sure the hook's tools resolve.
+export PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin:${PATH:-}"
+
+if [ "$#" -ge 1 ] && [ -f "$1" ]; then
+  cat "$1" | bash "$HOOK"
+  rm -f "$1"
+fi
+exit 0

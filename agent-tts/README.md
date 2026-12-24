@@ -4,7 +4,7 @@ Hear the gist of an agent's reply while you are away from the screen. When a rep
 `🔊 **Spoken:**` paragraph, a hook reads it aloud with macOS `say`, and a small popup lets you
 pause, stop or mute it. Replies without the marker stay silent.
 
-Works with Claude Code, Cursor and Grok Build. macOS only.
+Works with Claude Code, Cursor, Grok Build and OpenCode. macOS only.
 
 ## What it does
 
@@ -27,6 +27,9 @@ sentence splitter. Without `swiftc`, speech still works with a simpler splitter 
 ./install.sh --copy   # default: copies the files into ~/.claude/hooks
 ./install.sh --link   # symlinks to this checkout: edits here apply immediately
 ```
+
+This also installs the OpenCode server plugin into `~/.config/opencode/plugins/agent-tts`
+and the `tts-relay.app` launcher into `~/.claude/hooks/` (see [OpenCode setup](#opencode-setup)).
 
 Other options: `--no-build` and `--dry-run`. A differing file already in place is kept as
 `<name>.bak.<timestamp>`. Compiled binaries are built next to the installed sources.
@@ -56,6 +59,9 @@ these hooks only in trusted folders (`/hooks-trust`) and ignores `async`, which 
 hook returns at once.
 
 **Cursor** needs its own entry in `~/.cursor/hooks.json`. See [Cursor setup](#cursor-setup).
+
+**OpenCode** has no shell-command hooks; it uses a server plugin instead. See
+[OpenCode setup](#opencode-setup).
 
 ### 2. Tell the agent to write the marker
 
@@ -134,6 +140,63 @@ References: [hooks](https://cursor.com/docs/hooks),
 [third-party hooks](https://cursor.com/docs/reference/third-party-hooks),
 [rules](https://cursor.com/docs/rules).
 
+## OpenCode setup
+
+OpenCode (V2) has no shell-command hooks like Claude's `Stop`. The server plugin installed
+into `~/.config/opencode/plugins/agent-tts/` watches the equivalent event —
+`session.execution.succeeded`, fired when a turn's agent execution completes — extracts the
+final assistant message, and hands it to the same hook.
+
+### 1. Register the plugin
+
+In `~/.config/opencode/opencode.json`, keep any entries you already have:
+
+```json
+{
+  "plugins": [{ "package": "./plugins/agent-tts" }]
+}
+```
+
+The config reloads live; `opencode api get /api/plugin` should list `agent-tts` as active.
+
+### 2. Why the relay app
+
+The plugin cannot run `say` directly: the OpenCode server runs in launchd's **Background**
+domain, and every process it spawns inherits that domain, where `say` silently no-ops
+(exit 0, no audio — it even "synthesizes" empty files). So the plugin writes the payload to
+a temp file and launches `~/.claude/hooks/tts-relay.app` with `open`. LaunchServices runs
+the relay in the **Aqua** (GUI login) session, where it pipes the payload into
+`speak-summary.sh`. This is also why the popup panel works there.
+
+### 3. Marker rule
+
+Nothing to do: with no global `~/.config/opencode/AGENTS.md`, OpenCode falls back to
+`~/.claude/CLAUDE.md`, which already carries the "Spoken summaries" rule from step 2 of
+the install. (If you later add a global OpenCode instructions file, copy the rule into it.)
+
+### 4. Options
+
+The relayed process does not inherit the server's environment, so plugin options ride in
+the payload instead of env vars. In `opencode.json`:
+
+```json
+{
+  "plugins": [
+    {
+      "package": "./plugins/agent-tts",
+      "options": { "voice": "Rishi", "rate": 180, "maxChars": 1500, "prefix": true }
+    }
+  ]
+}
+```
+
+All fields optional; defaults come from the hook's environment. An environment value set at
+speak time still wins.
+
+The panel title reads `OpenCode · <session title>`. Subagent sessions are skipped (they
+speak through their parent), and one reply queues exactly one summary even with several
+project locations loaded: instances settle it with a lock file per reply message.
+
 ## Controls
 
 The popup has buttons. The same actions from a terminal:
@@ -171,12 +234,16 @@ Environment variables read by the hook:
 | `tts` | Command line controls, also used by the popup buttons |
 | `tts-panel/main.swift` | The popup |
 | `tts-split/main.swift` | Sentence splitter (Apple `NLTokenizer`, handles mixed Hindi and English) |
+| `opencode-plugin/index.js` | OpenCode server plugin: watches turn completion, feeds the hook |
+| `tts-relay.app` | One-file `.app` bundle the OpenCode plugin launches via `open` so speech runs in the GUI session |
 
 The hook detaches a worker and exits, so the agent is never blocked. State lives in
 `~/.claude/tts-state/`: `current.json` (who is speaking) and `queue/` (one file per waiting reply).
 
 The apps send different payloads. Claude Code and Grok Build include the reply text in `Stop`.
 Cursor includes it in `afterAgentResponse`; its `stop` only points at a transcript file, if any.
+OpenCode's plugin builds its own payload (`"app":"opencode"`, session id, working directory,
+session title, reply text, plus any voice/rate options) and pipes it through the relay.
 
 ## Troubleshooting
 
@@ -189,4 +256,6 @@ Cursor includes it in `afterAgentResponse`; its `stop` only points at a transcri
 ## Status
 
 Claude Code and local Cursor chats (Agent Host runtime) have spoken replies in the real apps. The
-Grok Build path is tested with sample payloads only.
+Grok Build path is tested with sample payloads only. OpenCode speaks verified end to end in the
+running app (server v2.6.7): a turn ending with the marker queues one summary and says it in
+full.

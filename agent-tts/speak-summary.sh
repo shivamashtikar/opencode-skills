@@ -3,6 +3,11 @@
 # No marker in the reply -> silent. The rule that makes Claude write the marker lives in
 # ~/.claude/CLAUDE.md.
 #
+# Also the Sarvam Code target: register this as a Stop hook in $SARVAM_HOME/config.toml
+# (default ~/.sarvam/config.toml). Sarvam Code's Stop payload carries session_id, cwd,
+# transcript_path, last_assistant_message and a turn_id extension. If the CLI runs in
+# launchd's Background domain, the hook relays through tts-relay.app (see below).
+#
 # Also the OpenCode target: the plugin at ~/.config/opencode/plugins/agent-tts watches
 # session.execution.succeeded, writes the payload ("app":"opencode") to a temp file and
 # hands it to ~/.claude/hooks/tts-relay.app, which pipes it here from the GUI login
@@ -199,6 +204,19 @@ MAX_CHARS="${TTS_MAX_CHARS:-1500}"
 
 input="$(cat)"
 
+# If the agent runs in launchd's Background domain (for example Sarvam Code launched by a
+# service or the desktop app), every child inherits that domain and `say` silently no-ops.
+# Hand the payload to tts-relay.app, which LaunchServices runs in the Aqua login session.
+# The relay sets TTS_RELAYED=1 so the relayed hook proceeds; a terminal (Aqua) hook skips this.
+if [ "${TTS_RELAYED:-}" != "1" ] && [ "$(launchctl managername 2>/dev/null)" != "Aqua" ] \
+  && command -v open >/dev/null 2>&1 && [ -d "$HOME/.claude/hooks/tts-relay.app" ]; then
+  tmpdir="${TMPDIR:-/tmp}"; tmpdir="${tmpdir%/}"
+  payload="$tmpdir/agent-tts-relay-$$-$(date +%s).json"
+  printf '%s' "$input" > "$payload"
+  open -n "$HOME/.claude/hooks/tts-relay.app" --args "$payload" >/dev/null 2>&1
+  exit 0
+fi
+
 # Which agent app sent this? OpenCode: explicit "app":"opencode" (payload built by the OpenCode
 # plugin, which also passes the session title in `.title`). Claude Code: snake_case + session_id.
 # Grok Build: camelCase (sessionId, lastAssistantMessage). Cursor: conversation_id; its `stop`
@@ -208,7 +226,9 @@ agent="Claude"
 if [ "$(printf '%s' "$input" | jq -r '.app // empty')" = "opencode" ]; then agent="OpenCode"
 elif [ -n "$(printf '%s' "$input" | jq -r '.conversation_id // empty')" ]; then agent="Cursor"
 elif [ -z "$(printf '%s' "$input" | jq -r '.session_id // empty')" ] \
-  && [ -n "$(printf '%s' "$input" | jq -r '.sessionId // empty')" ]; then agent="Grok"; fi
+  && [ -n "$(printf '%s' "$input" | jq -r '.sessionId // empty')" ]; then agent="Grok"
+# Sarvam Code adds turn_id to the Stop payload (its extension to the Claude shape).
+elif [ -n "$(printf '%s' "$input" | jq -r '.turn_id // empty')" ]; then agent="Sarvam Code"; fi
 
 event="$(printf '%s' "$input" | jq -r '.hook_event_name // empty')"
 

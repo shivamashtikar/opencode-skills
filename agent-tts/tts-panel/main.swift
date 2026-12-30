@@ -1,7 +1,9 @@
 // tts-panel: small always-on-top "now speaking" panel for Claude spoken summaries.
 // Reads ~/.claude/tts-state/current.json (who is speaking, player pid) and
 // ~/.claude/tts-state/queue/*.json (who is waiting). Buttons call ~/.claude/hooks/tts.
-// Never takes focus. Hides when idle and quits after 15 s of nothing to show.
+// Summaries held during a call or a screen lock are counted from tts-state/history/ and offered
+// once the hold is over. Never takes focus. Hides when idle and quits after 15 s of nothing to
+// show (it stays, hidden, while something is still marked missed).
 import AppKit
 import Darwin
 
@@ -9,6 +11,7 @@ let home = FileManager.default.homeDirectoryForCurrentUser.path
 let stateDir = home + "/.claude/tts-state"
 let currentPath = stateDir + "/current.json"
 let queueDir = stateDir + "/queue"
+let historyDir = stateDir + "/history"
 let muteFlag = home + "/.claude/tts-off"
 let ttsCLI = home + "/.claude/hooks/tts"
 
@@ -42,10 +45,17 @@ func item(_ o: [String: Any], pidKey: String) -> Item {
     return it
 }
 
+func isSupportedLink(_ link: String) -> Bool {
+    link.hasPrefix("claude://code/") || link.hasPrefix("tmux://") || link.hasPrefix("app://")
+}
+
 // Only ever open our own deep links, whatever a state file says.
 func openThread(_ link: String) {
-    guard link.hasPrefix("claude://code/"), let u = URL(string: link) else { return }
-    NSWorkspace.shared.open(u)
+    if link.hasPrefix("claude://code/"), let u = URL(string: link) {
+        NSWorkspace.shared.open(u)
+    } else if link.hasPrefix("tmux://") || link.hasPrefix("app://") {
+        runCLI(["open", link])
+    }
 }
 
 // A label that opens a thread when clicked. Works on the first click even though the panel
@@ -100,6 +110,48 @@ func readQueue() -> [Item] {
     return out.sorted { $0.enq < $1.enq }
 }
 
+// Newest first: summaries that were held instead of spoken.
+func readMissed() -> [Item] {
+    let names = (try? FileManager.default.contentsOfDirectory(atPath: historyDir)) ?? []
+    return names.filter { $0.hasSuffix(".json") }.sorted(by: >).compactMap { n in
+        guard let o = readJSON(historyDir + "/" + n), (o["status"] as? String) == "missed" else { return nil }
+        return item(o, pidKey: "pid")
+    }
+}
+
+// Asks `tts hold-state` whether we are still on a call or locked, off the main thread. An answer
+// is only trusted for a few seconds, so a stale "free" never shows the panel during a new call.
+final class HoldCheck {
+    private var busy = false
+    private var answered = Date.distantPast
+    private var reason = ""
+    var isFree: Bool { reason.isEmpty && Date().timeIntervalSince(answered) < 5 }
+
+    func refresh() {
+        if busy || Date().timeIntervalSince(answered) < 2 { return }
+        busy = true
+        DispatchQueue.global().async {
+            let p = Process()
+            let out = Pipe()
+            p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = [ttsCLI, "hold-state"]
+            p.standardOutput = out
+            p.standardError = FileHandle.nullDevice
+            var text = "unknown"
+            if (try? p.run()) != nil {
+                let data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            DispatchQueue.main.async {
+                self.reason = text
+                self.answered = Date()
+                self.busy = false
+            }
+        }
+    }
+}
+
 final class Act: NSObject {
     let f: () -> Void
     init(_ f: @escaping () -> Void) { self.f = f }
@@ -121,6 +173,9 @@ final class Controller {
     var idleSince: Date? = Date()
     var mutedUntil = Date.distantPast
     var wasMuted = FileManager.default.fileExists(atPath: muteFlag)
+    var missed: [Item] = []
+    var missedRead = Date.distantPast
+    let holdCheck = HoldCheck()
 
     init() {
         panel = HUD(contentRect: NSRect(x: 0, y: 0, width: width, height: 120),
@@ -146,10 +201,13 @@ final class Controller {
     func label(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular,
                color: NSColor = .labelColor, lines: Int = 1, link: String = "") -> NSTextField {
         let t: NSTextField
-        if link.hasPrefix("claude://") {
+        if isSupportedLink(link) {
             let l = LinkLabel(wrappingLabelWithString: size >= 12 ? s + "  ↗" : s)
             l.link = link
-            l.toolTip = "Open this thread in Claude"
+            if link.hasPrefix("claude://") { l.toolTip = "Open this thread in Claude" }
+            else if link.hasPrefix("tmux://") { l.toolTip = "Jump to tmux pane" }
+            else if link.hasPrefix("app://Cursor") { l.toolTip = "Open in Cursor" }
+            else { l.toolTip = "Switch to app" }
             t = l
         } else {
             t = NSTextField(wrappingLabelWithString: s)
@@ -184,7 +242,7 @@ final class Controller {
         return s
     }
 
-    func render(cur: Item?, queue: [Item], paused: Bool, toastMuted: Bool) {
+    func render(cur: Item?, queue: [Item], paused: Bool, toastMuted: Bool, missed: [Item] = []) {
         effect.subviews.forEach { $0.removeFromSuperview() }
         acts.removeAll()
 
@@ -207,6 +265,21 @@ final class Controller {
                 label("Spoken summaries are muted", size: 12, weight: .semibold),
             ]))
             stack.addArrangedSubview(button("Unmute", "speaker.wave.2.fill") { runCLI(["unmute"]) })
+        } else if let latest = missed.first {
+            stack.addArrangedSubview(hstack([
+                label("●", size: 11, color: .systemOrange),
+                label("\(missed.count) missed", size: 12, weight: .semibold),
+            ]))
+            stack.addArrangedSubview(label(latest.title.isEmpty ? latest.project : latest.title,
+                                           size: 13, weight: .semibold, link: latest.link))
+            if !latest.excerpt.isEmpty {
+                stack.addArrangedSubview(label(latest.excerpt, size: 11,
+                                               color: .secondaryLabelColor, lines: 2))
+            }
+            stack.addArrangedSubview(hstack([
+                button("Play", "play.fill") { runCLI(["replay", "missed"]) },
+                button("Dismiss", "xmark") { runCLI(["dismiss"]) },
+            ]))
         } else {
             let waiting = queue.count
             var head: [NSView] = [
@@ -324,9 +397,15 @@ final class Controller {
         if muted && !wasMuted { mutedUntil = Date().addingTimeInterval(6) }
         wasMuted = muted
 
+        if Date().timeIntervalSince(missedRead) > 1 {
+            missed = readMissed()
+            missedRead = Date()
+        }
+        let idle = cur == nil && queue.isEmpty
+        if idle && !muted && !missed.isEmpty { holdCheck.refresh() }
+
         var sig = ""
-        var toast = false
-        if cur != nil || !queue.isEmpty {
+        if !idle {
             idleSince = nil
             let paused = FileManager.default.fileExists(atPath: pausedFlag)
                 || (cur.map { alive($0.pid) && isStopped($0.pid) } ?? false)
@@ -338,17 +417,23 @@ final class Controller {
             show()
         } else if muted && Date() < mutedUntil {
             idleSince = nil
-            toast = true
             sig = "M"
             if sig != lastSig { render(cur: nil, queue: [], paused: false, toastMuted: true) }
             show()
+        } else if !muted && !missed.isEmpty && holdCheck.isFree {
+            idleSince = nil
+            sig = "H|\(missed.count)|\(missed[0].session)|\(missed[0].excerpt)"
+            if sig != lastSig {
+                render(cur: nil, queue: [], paused: false, toastMuted: false, missed: missed)
+            }
+            show()
         } else {
             hide()
+            if !missed.isEmpty { idleSince = nil; return }
             if idleSince == nil { idleSince = Date() }
             if Date().timeIntervalSince(idleSince!) > 15 { exit(0) }
             return
         }
-        _ = toast
         lastSig = sig
     }
 }

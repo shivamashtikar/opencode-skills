@@ -1,31 +1,55 @@
 #!/usr/bin/env bash
-# Control Claude's spoken summaries (see speak-summary.sh). Also used by the tts-panel buttons.
-#   tts pause          freeze the current speech mid-sentence
-#   tts resume         continue from where it froze
-#   tts next           stop the current summary (all its chunks); the next queued one (if any) starts
-#   tts skip <session> drop one queued summary
-#   tts clear          drop all queued summaries (current keeps speaking)
-#   tts stop           stop current AND clear the queue (future summaries still play)
-#   tts mute           "on a call": stop everything now and stay silent until unmute
-#   tts unmute         allow speech again
-#   tts status         show what is going on
-flag="$HOME/.claude/tts-off"
-state="$HOME/.claude/tts-state"
-cur="$state/current.json"
-qdir="$state/queue"
+# Control spoken summaries (see speak-summary.sh). Also used by the tts-panel buttons.
+#   tts pause            freeze the current speech mid-sentence
+#   tts resume           continue from where it froze
+#   tts next             stop the current summary (all its chunks); the next queued one starts
+#   tts skip <session>   drop one queued summary
+#   tts clear            drop all queued summaries (current keeps speaking)
+#   tts stop             stop current AND clear the queue (future summaries still play)
+#   tts mute             stop everything now and stay silent until unmute
+#   tts unmute           allow speech again
+#   tts replay [n]       say the last summary again, or number n from the history
+#   tts replay missed    say what you missed (the newest from each thread)
+#   tts dismiss          forget the missed ones
+#   tts history          list recent summaries
+#   tts status           show what is going on
+#   tts doctor           check the setup of each app
+#   tts test             speak a short test sentence
+#   tts log [n]          what happened to the last n hook calls
+set -u
+export LC_ALL=en_US.UTF-8
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+unset TTS_WORKER TTS_REPLAY   # a replay must start a fresh hook call, never act as a worker
 
-cur_pid() { [ -f "$cur" ] && jq -r '.pid // empty' "$cur" 2>/dev/null; }          # the player (say)
-cur_worker() { [ -f "$cur" ] && jq -r '.workerPid // empty' "$cur" 2>/dev/null; }  # the hook worker
+SELF="${BASH_SOURCE[0]}"
+HOOKDIR="$(cd "$(dirname "$SELF")" && pwd)"
+LIB="$HOOKDIR/tts-lib.sh"
+[ -f "$LIB" ] || LIB="$(dirname "$(readlink "$SELF")")/tts-lib.sh"
+# shellcheck source=tts-lib.sh
+. "$LIB" || exit 1
+HOOK="$HOOKDIR/speak-summary.sh"
+
+cur_pid() { [ -f "$CUR" ] && jq -r '.pid // empty' "$CUR" 2>/dev/null; }          # the player
+cur_worker() { [ -f "$CUR" ] && jq -r '.workerPid // empty' "$CUR" 2>/dev/null; }  # the hook worker
 
 # Signal the player recorded in the state file; fall back to any `say` process.
 sig_player() {
   local pid; pid="$(cur_pid)"
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "-$1" "$pid" 2>/dev/null; return; fi
-  [ -f "$cur" ] && return 0   # a summary is active but between chunks: nothing to signal right now
+  [ -f "$CUR" ] && return 0   # a summary is active but between chunks: nothing to signal right now
   pkill "-$1" -x say 2>/dev/null
 }
 
-clear_queue() { rm -f "$qdir"/*.json 2>/dev/null; }
+# Record in the history what we are about to do to the queued and the current summary.
+mark_queue() {
+  local f
+  for f in "$QDIR"/*.json; do
+    [ -e "$f" ] && hist_finish "$(jq -r '.hist // empty' "$f" 2>/dev/null)" "$1"
+  done
+}
+mark_current() { [ -f "$CUR" ] && hist_finish "$(jq -r '.hist // empty' "$CUR" 2>/dev/null)" "$1"; }
+
+clear_queue() { rm -f "$QDIR"/*.json 2>/dev/null; }
 
 stop_current() {
   sig_player CONT   # a frozen process ignores TERM until resumed
@@ -35,51 +59,283 @@ stop_current() {
 kill_all() {
   local pid; pid="$(cur_pid)"   # read it first: killing the worker deletes current.json
   clear_queue
-  pkill -f 'hooks/speak-summary.sh' 2>/dev/null  # workers first, so nothing starts next
+  # Workers first, so nothing starts next. Only ones running from this install.
+  pkill -f "$HOOK" 2>/dev/null
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
     kill -CONT "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null
   else
     pkill -CONT -x say 2>/dev/null; pkill -TERM -x say 2>/dev/null
   fi
-  rm -f "${TMPDIR:-/tmp}/claude-tts.lock" "$cur" "$state/paused" "$state"/skip.*
+  local tmp="${TMPDIR:-/tmp}"
+  rm -f "${tmp%/}/claude-tts.lock" "$CUR" "$STATE/paused" "$STATE"/skip.* "$STATE"/held.*
 }
 
 # Stop the whole current summary (all remaining chunks), not just the chunk being spoken.
 # The worker checks for skip.<its pid> between chunks and ends; the next queued summary starts.
 next_summary() {
   local w; w="$(cur_worker)"
-  [ -n "$w" ] && touch "$state/skip.$w"
-  rm -f "$state/paused"
+  [ -n "$w" ] && touch "$STATE/skip.$w"
+  rm -f "$STATE/paused"
   stop_current
 }
 
+# Say a summary from the history again. $1 is its history file.
+replay_one() { TTS_REPLAY="$1" bash "$HOOK" </dev/null; }
+
+replay() {
+  if [ -e "$OFF" ]; then echo "muted: run 'tts unmute' first"; return 1; fi
+  local what="${1:-1}" f s seen=" " picked=""
+  case "$what" in
+    missed)
+      while IFS= read -r f; do
+        [ -n "$f" ] && [ "$(hist_get "$f" status)" = missed ] || continue
+        s="$(hist_get "$f" session)"
+        case "$seen" in
+          *" $s "*) hist_set "$f" replaced ;;
+          *) seen="$seen$s "; picked="$f"$'\n'"$picked" ;;   # oldest first
+        esac
+      done <<<"$(hist_list)"
+      [ -n "$picked" ] || { echo "nothing was missed"; return 0; }
+      while IFS= read -r f; do
+        [ -n "$f" ] && replay_one "$f"
+      done <<<"$picked"
+      echo "replaying what you missed" ;;
+    *[!0-9]*) echo "usage: tts replay [number | missed]"; return 1 ;;
+    *)
+      f="$(hist_list | sed -n "${what}p")"
+      [ -n "$f" ] || { echo "nothing to replay"; return 1; }
+      replay_one "$f"
+      echo "replaying: $(hist_get "$f" title)" ;;
+  esac
+}
+
+history_list() {
+  local n=0 f at
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    n=$((n + 1))
+    at="$(hist_get "$f" at)"
+    printf '%3d  %s  %-8s  %s\n       %.90s\n' "$n" "$(date -r $((at / 1000)) '+%d %b %H:%M')" \
+      "$(hist_get "$f" status)" "$(hist_get "$f" title)" "$(hist_get "$f" excerpt)"
+  done <<<"$(hist_list)"
+  [ "$n" -gt 0 ] || echo "no summaries yet"
+}
+
+status() {
+  local pid wpid s n f reason
+  [ -e "$OFF" ] && echo "muted" || echo "unmuted"
+  if reason="$(hold_reason)"; then echo "holding: $(hold_words "$reason")"; fi
+  pid="$(cur_pid)"; wpid="$(cur_worker)"
+  if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+    s="yes"
+    [ -e "$STATE/paused" ] && s="paused"
+    [ -n "$pid" ] && [ "$(ps -o state= -p "$pid" 2>/dev/null | cut -c1)" = "T" ] && s="paused"
+    echo "speaking: $s  [$(jq -r '.title // .project' "$CUR")]  chunk $(jq -r '"\(.chunk)/\(.chunks)"' "$CUR")"
+  elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    echo "speaking: yes  [$(jq -r '.title // .project' "$CUR")]"
+  elif pgrep -x say >/dev/null; then
+    echo "speaking: yes (no state file)"
+  else
+    echo "speaking: no"
+  fi
+  n="$(ls "$QDIR"/*.json 2>/dev/null | wc -l | tr -d ' ')"
+  echo "queued: $n"
+  for f in "$QDIR"/*.json; do [ -e "$f" ] && echo "  - $(jq -r '.title // .project' "$f")"; done
+  echo "missed: $(hist_missed_count)"
+}
+
+ok() { echo "  ok    $1"; }
+bad() { echo "  FIX   $1"; }
+na() { echo "  --    $1"; }
+
+# app <name> <config file> <jq test that is true when registered> <how to fix>
+app() {
+  if [ ! -f "$2" ]; then na "$1: not set up on this Mac"
+  elif jq -e "$3" "$2" >/dev/null 2>&1; then ok "$1: hook registered"
+  else bad "$1: $4"; fi
+}
+
+doctor() {
+  local t f changed reason manifest="$HOOKDIR/.agent-tts-manifest" toml
+  echo "Tools"
+  for t in say jq perl afplay curl; do
+    command -v "$t" >/dev/null 2>&1 && ok "$t" || bad "$t is missing"
+  done
+  for t in tts-split tts-panel; do
+    [ -x "$HOOKDIR/$t/$t" ] && ok "$t is built" || bad "$t is not built: run ./install.sh (needs swiftc)"
+  done
+
+  echo "Install"
+  if [ -f "$manifest" ]; then
+    changed="$(shasum -c "$manifest" 2>/dev/null | grep -v ': OK$' | sed 's/: .*//')"
+    if [ -z "$changed" ]; then ok "installed files match the last install"
+    else for f in $changed; do bad "changed since install: $f (run ./install.sh)"; done; fi
+  else
+    bad "no install record: run ./install.sh"
+  fi
+
+  echo "Apps"
+  app "Claude Code" "$HOME/.claude/settings.json" \
+    '[.hooks.Stop[]?.hooks[]?.command] | any(test("speak-summary"))' \
+    "add the Stop hook to ~/.claude/settings.json"
+  app "Cursor" "$HOME/.cursor/hooks.json" \
+    '[.hooks.afterAgentResponse[]?.command] | any(test("speak-summary"))' \
+    "add the afterAgentResponse hook to ~/.cursor/hooks.json"
+  app "OpenCode" "$HOME/.config/opencode/opencode.json" \
+    '[(.plugins // .plugin // [])[] | if type == "object" then .package else . end] | any(test("agent-tts"))' \
+    "add ./plugins/agent-tts to the plugin list in opencode.json"
+  toml="${SARVAM_HOME:-$HOME/.sarvam}/config.toml"
+  if [ ! -f "$toml" ]; then na "Sarvam Code: not set up on this Mac"
+  elif grep -q 'speak-summary' "$toml"; then ok "Sarvam Code: hook registered"
+  else bad "Sarvam Code: add the Stop hook to config.toml"; fi
+  if grep -q 'Spoken:' "$HOME/.claude/CLAUDE.md" 2>/dev/null; then ok "marker rule is in ~/.claude/CLAUDE.md"
+  else bad "add the marker rule to ~/.claude/CLAUDE.md (see README)"; fi
+  [ -f "$HOME/.cursor/hooks.json" ] && na "Cursor: also check the rule is in Customize > Rules > User Rules (cannot be read from here)"
+
+  echo "Now"
+  [ -e "$OFF" ] && bad "muted: run tts unmute" || ok "not muted"
+  [ -e "$HOME/.claude/tts-debug" ] && bad "debug capture is on and saves replies: rm ~/.claude/tts-debug"
+  if reason="$(hold_reason)"; then na "holding speech: $(hold_words "$reason")"
+  else ok "not holding (TTS_HOLD=${TTS_HOLD:-call,locked})"; fi
+  if [ "${TTS_ENGINE:-say}" = sarvam ]; then
+    if sarvam_key >/dev/null; then ok "voice: Sarvam, key found in ${TTS_SARVAM_KEY_VAR:-SARVAM_API_KEY}"
+    else bad "voice: Sarvam, but ${TTS_SARVAM_KEY_VAR:-SARVAM_API_KEY} is empty (say is used)"; fi
+  else
+    ok "voice: macOS say"
+  fi
+  na "missed summaries: $(hist_missed_count)"
+}
+
+speak_test() {
+  jq -nc '{hook_event_name:"Stop", session_id:"tts-test", cwd:"",
+           last_assistant_message:"🔊 Spoken: This is a test of the spoken summaries."}' | bash "$HOOK"
+  local f; f="$(hist_list | head -1)"
+  if [ -n "$f" ] && [ "$(hist_get "$f" status)" = missed ]; then
+    echo "not spoken: $(tail -n 1 "$LOG" | cut -f3)"
+  else
+    echo "sent: you should hear it now"
+  fi
+}
+
+uri_decode() {
+  printf '%s' "$1" | perl -pe 's/\+/ /g; s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg'
+}
+
+term_to_app() {
+  case "$1" in
+    *kitty*|*Kitty*) echo "kitty" ;;
+    *iTerm*) echo "iTerm" ;;
+    *ghostty*|*Ghostty*) echo "Ghostty" ;;
+    *WezTerm*|*wezterm*) echo "WezTerm" ;;
+    *Alacritty*|*alacritty*) echo "Alacritty" ;;
+    *Apple_Terminal*|*Terminal*) echo "Terminal" ;;
+  esac
+}
+
+is_allowed_app() {
+  case "$1" in
+    Cursor|kitty|iTerm|Ghostty|WezTerm|Alacritty|Terminal|OpenCode|"Sarvam Code") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Jump to the source of a popup click: claude://code/..., tmux://%N[?app=&sock=], app://<App>[?cwd=]
+open_link() {
+  local link="${1:-}" rest query pair k v pane app="" sock="" cwd="" client="" term=""
+  local -a tcmd
+  case "$link" in
+    claude://code/*)
+      open "$link" >/dev/null 2>&1 ;;
+    tmux://*)
+      rest="${link#tmux://}"
+      pane="${rest%%\?*}"
+      query=""
+      [ "$rest" != "$pane" ] && query="${rest#*\?}"
+      [[ "$pane" =~ ^%[0-9]+$ ]] || return 1
+      if [ -n "$query" ]; then
+        IFS='&' read -r -a pairs <<<"$query"
+        for pair in "${pairs[@]}"; do
+          k="${pair%%=*}"; v="$(uri_decode "${pair#*=}")"
+          case "$k" in
+            app) app="$v" ;;
+            sock) sock="$v" ;;
+          esac
+        done
+      fi
+      tcmd=(tmux)
+      [ -n "$sock" ] && [ -S "$sock" ] && tcmd+=(-S "$sock")
+      if command -v tmux >/dev/null 2>&1; then
+        IFS=$'\t' read -r client term < <("${tcmd[@]}" list-clients -F '#{client_name}	#{client_termname}' 2>/dev/null | head -1)
+        if [ -n "$client" ]; then
+          "${tcmd[@]}" switch-client -c "$client" -t "$pane" 2>/dev/null || true
+        else
+          "${tcmd[@]}" switch-client -t "$pane" 2>/dev/null || true
+        fi
+        "${tcmd[@]}" select-window -t "$pane" 2>/dev/null || true
+        "${tcmd[@]}" select-pane -t "$pane" 2>/dev/null || true
+      fi
+      [ -n "$app" ] || app="$(term_to_app "$term")"
+      if [ -n "$app" ] && is_allowed_app "$app"; then
+        open -a "$app" >/dev/null 2>&1
+      fi
+      ;;
+    app://*)
+      rest="${link#app://}"
+      app="$(uri_decode "${rest%%\?*}")"
+      query=""
+      [ "$rest" != "${rest%%\?*}" ] && query="${rest#*\?}"
+      is_allowed_app "$app" || return 1
+      if [ -n "$query" ]; then
+        IFS='&' read -r -a pairs <<<"$query"
+        for pair in "${pairs[@]}"; do
+          k="${pair%%=*}"; v="$(uri_decode "${pair#*=}")"
+          [ "$k" = "cwd" ] && cwd="$v"
+        done
+      fi
+      if [ "$app" = "Cursor" ] && [ -n "$cwd" ] && [ -d "$cwd" ]; then
+        open -a Cursor "$cwd" >/dev/null 2>&1
+      else
+        open -a "$app" >/dev/null 2>&1
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+load_config
+
 case "${1:-status}" in
   # The flag also holds the worker back in the gap between chunks, when no player is running.
-  pause)  if [ -f "$cur" ]; then touch "$state/paused"; sig_player STOP; echo "paused"; else echo "nothing is speaking"; fi ;;
-  resume) rm -f "$state/paused"; sig_player CONT; echo "resumed" ;;
-  next)   next_summary; echo "stopped current summary" ;;
-  skip)   [ -n "${2:-}" ] && rm -f "$qdir"/*-"$2".json && echo "skipped" || echo "usage: tts skip <session>" ;;
-  clear)  clear_queue; echo "queue cleared" ;;
-  stop)   kill_all; echo "stopped (queue cleared)" ;;
-  mute)   touch "$flag"; kill_all; echo "muted" ;;
-  unmute) rm -f "$flag"; echo "unmuted" ;;
-  status)
-    [ -e "$flag" ] && echo "muted" || echo "unmuted"
-    pid="$(cur_pid)"; wpid="$(cur_worker)"
-    if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
-      s="yes"
-      [ -e "$state/paused" ] && s="paused"
-      [ -n "$pid" ] && [ "$(ps -o state= -p "$pid" 2>/dev/null | cut -c1)" = "T" ] && s="paused"
-      echo "speaking: $s  [$(jq -r '.title // .project' "$cur")]  chunk $(jq -r '"\(.chunk)/\(.chunks)"' "$cur")"
-    elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      echo "speaking: yes  [$(jq -r '.title // .project' "$cur")]"
-    elif pgrep -x say >/dev/null; then
-      echo "speaking: yes (no state file)"
+  pause)  if [ -f "$CUR" ]; then touch "$STATE/paused"; sig_player STOP; echo "paused"; else echo "nothing is speaking"; fi ;;
+  resume) rm -f "$STATE/paused"; sig_player CONT; echo "resumed" ;;
+  next)   mark_current stopped; next_summary; echo "stopped current summary" ;;
+  skip)
+    if [ -n "${2:-}" ]; then
+      for f in "$QDIR"/*-"$2".json; do
+        [ -e "$f" ] || continue
+        hist_finish "$(jq -r '.hist // empty' "$f" 2>/dev/null)" skipped
+        rm -f "$f"
+        echo "skipped"
+      done
     else
-      echo "speaking: no"
-    fi
-    n="$(ls "$qdir"/*.json 2>/dev/null | wc -l | tr -d ' ')"
-    echo "queued: $n"
-    for f in "$qdir"/*.json; do [ -e "$f" ] && echo "  - $(jq -r '.title // .project' "$f")"; done ;;
-  *) sed -n '2,12p' "$0"; exit 1 ;;
+      echo "usage: tts skip <session>"
+    fi ;;
+  clear)  mark_queue skipped; clear_queue; echo "queue cleared" ;;
+  stop)   mark_queue skipped; mark_current stopped; kill_all; echo "stopped (queue cleared)" ;;
+  mute)   mark_queue missed; mark_current missed; touch "$OFF"; kill_all; echo "muted" ;;
+  unmute) rm -f "$OFF"; echo "unmuted" ;;
+  replay) replay "${2:-}" ;;
+  dismiss)
+    for f in "$HIST"/*.json; do
+      [ -e "$f" ] && [ "$(hist_get "$f" status)" = missed ] && hist_set "$f" skipped
+    done
+    echo "dismissed" ;;
+  history) history_list ;;
+  hold-state) hold_reason || true ;;   # for the panel
+  open)   open_link "${2:-}" ;;
+  status) status ;;
+  doctor) doctor ;;
+  test) speak_test ;;
+  log) tail -n "${2:-20}" "$LOG" 2>/dev/null || echo "nothing logged yet" ;;
+  *) sed -n '2,18p' "$0"; exit 1 ;;
 esac

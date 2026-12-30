@@ -23,7 +23,7 @@ for arg in "$@"; do
   esac
 done
 
-FILES="speak-summary.sh tts tts-panel/main.swift tts-panel/build.sh tts-split/main.swift tts-split/build.sh"
+FILES="speak-summary.sh tts-lib.sh tts tts-panel/main.swift tts-panel/build.sh tts-split/main.swift tts-split/build.sh"
 
 # Put one file in place. A differing file already there is kept as <name>.bak.<timestamp>.
 put() {
@@ -39,6 +39,15 @@ put() {
   fi
   if [ "$MODE" = link ]; then ln -s "$src" "$dst"; else cp -p "$src" "$dst"; fi
   echo "$MODE: $dst"
+  prune_backups "$dst"
+}
+
+# Keep only the two newest backups of a file (the names end in a timestamp).
+prune_backups() {
+  local old
+  { ls "$1".bak.* 2>/dev/null || true; } | sort -r | tail -n +3 | while IFS= read -r old; do
+    rm -f "$old"
+  done
 }
 
 for f in $FILES; do put "$SRC/$f" "$DEST/$f"; done
@@ -47,6 +56,12 @@ put "$SRC/tts-relay.app/Contents/MacOS/tts-relay" "$DEST/tts-relay.app/Contents/
 put "$SRC/tts-relay.app/Contents/Info.plist" "$DEST/tts-relay.app/Contents/Info.plist"
 
 [ "$DRY" = 1 ] && exit 0
+
+# Record what was installed, so `tts doctor` can spot files that have changed since.
+( cd "$DEST" && shasum "$DEST/speak-summary.sh" "$DEST/tts-lib.sh" "$DEST/tts" \
+    "$DEST/tts-panel/main.swift" "$DEST/tts-split/main.swift" \
+    "$DEST/tts-relay.app/Contents/MacOS/tts-relay" > "$DEST/.agent-tts-manifest" )
+[ -f "$OCDEST/index.js" ] && shasum "$OCDEST/index.js" >> "$DEST/.agent-tts-manifest"
 
 if [ "$BUILD" = 1 ]; then
   if command -v swiftc >/dev/null 2>&1; then

@@ -8,13 +8,17 @@ Works with Claude Code, Cursor, Grok Build, OpenCode and Sarvam Code. macOS only
 
 ## What it does
 
-- Speaks only the paragraph after the last `🔊 Spoken:` marker, prefixed with the project name.
+- Speaks only the paragraph after the last `🔊 Spoken:` marker that starts a line, prefixed with the
+  project name. Markers quoted mid-sentence or inside code blocks are ignored.
 - Splits long text into short sentence chunks, one `say` call each (long single calls can stall).
 - Queues replies from parallel sessions, first come first served. A newer reply from the same
   session replaces its older one.
 - Shows a popup at the bottom right: thread title, current chunk, Pause / Stop / Mute, and the
   waiting queue with Skip and Clear. It never takes focus and quits when idle.
 - For Claude desktop threads, clicking the title opens that thread (`claude://code/` deep link).
+- Stays quiet while you are on a call or your screen is locked, then offers what you missed.
+- Keeps recent summaries, so you can replay one you did not catch.
+- Can use a Sarvam voice instead of `say` (opt-in).
 
 ## Requirements
 
@@ -269,6 +273,20 @@ The panel title reads `Sarvam Code · <project>`, and clicking it does nothing (
 is for Claude desktop only). The hook inherits your shell environment, so the settings below
 work as usual.
 
+## Calls and locked screen
+
+Speech is held, not spoken:
+
+- while the microphone is in use (a call or dictation), detected from `pmset -g assertions`;
+- while the screen is locked;
+- while muted.
+
+A call or lock that starts mid-summary stops it. Held summaries are marked **missed**. Once you are
+free, the popup shows how many, with **Play** and **Dismiss**. Nothing plays by itself. Play says the
+newest one from each thread.
+
+Set `TTS_HOLD=call` to ignore the screen lock, or `TTS_HOLD=off` to never hold.
+
 ## Controls
 
 The popup has buttons. The same actions from a terminal:
@@ -284,33 +302,69 @@ The popup has buttons. The same actions from a terminal:
 | `tts skip <session>` | Drop one queued summary |
 | `tts clear` | Drop the queue, keep speaking the current one |
 | `tts stop` | Stop now and clear the queue |
-| `tts mute` / `tts unmute` | Silence everything (on a call) until unmuted |
+| `tts mute` / `tts unmute` | Silence everything until unmuted |
+| `tts replay` / `tts replay 3` | Say the last summary again, or number 3 from the history |
+| `tts replay missed` | Say what you missed |
+| `tts dismiss` | Forget the missed ones |
+| `tts history` | Recent summaries and what happened to each |
+| `tts doctor` | Check tools, install and each app's hook |
+| `tts test` | Speak a short sentence through the whole path |
+| `tts log` | Why recent replies were or were not spoken |
+
+History lives in `~/.claude/tts-state/history/`, readable only by you: the last 50 summaries, at
+most 7 days old. The log keeps 500 lines and no reply text.
 
 ## Settings
 
-Environment variables read by the hook:
+Put `KEY=value` lines in `~/.claude/tts-config`, one per line, without trailing comments. This works
+for every app. An environment variable of the same name wins. The file is read, never executed.
 
-| Variable | Default | Meaning |
+| Key | Default | Meaning |
 |---|---|---|
 | `SAY_VOICE` | system voice | Voice for `say`, for example `Rishi` |
 | `SAY_RATE` | system rate | Words per minute |
 | `TTS_MAX_CHARS` | `1500` | Longest summary spoken |
 | `TTS_CHUNK_CHARS` | `180` | Target size of one chunk |
 | `TTS_PREFIX` | `1` | `0` drops the "In <project>." prefix |
+| `TTS_HOLD` | `call,locked` | When to hold speech; `off` to never hold |
+| `TTS_ENGINE` | `say` | `sarvam` for the Sarvam voice |
+| `TTS_SARVAM_KEY_VAR` | `SARVAM_API_KEY` | Name of the environment variable that holds your key |
+| `TTS_SARVAM_SPEAKER` | `shubh_enhi_ads` | Any speaker of the chosen model |
+| `TTS_SARVAM_MODEL` | `bulbul:v4-flash` | Text-to-speech model |
+| `TTS_SARVAM_PACE` | `1` | 0.5 to 2.0 |
+
+## Sarvam voice
+
+Opt-in, because **each summary's text is sent to Sarvam's API**, and calls use your quota.
+
+```
+TTS_ENGINE=sarvam
+TTS_SARVAM_KEY_VAR=SARVAM_API_KEY
+```
+
+The key stays in your environment; nothing writes it to disk. Apps opened from the Dock do not see
+shell exports, so when the variable is empty the hook asks your login shell for it. Text with
+Devanagari is sent as `hi-IN`, the rest as `en-IN`. If there is no key, the API returns an error or
+a request takes over 8 seconds, the rest of that summary uses `say` and `tts log` says why.
+
+API: [text to speech](https://docs.sarvam.ai/api/api-guides-tutorials/text-to-speech/overview).
 
 ## Files
 
 | File | Role |
 |---|---|
 | `speak-summary.sh` | The hook: extracts the marker paragraph, chunks, queues and speaks |
+| `tts-lib.sh` | Shared by the hook and `tts`: settings, history, log, hold checks, Sarvam requests |
 | `tts` | Command line controls, also used by the popup buttons |
+| `tests/` | `./tests/run.sh`: silent tests with a temporary home and fake audio |
 | `tts-panel/main.swift` | The popup |
 | `tts-split/main.swift` | Sentence splitter (Apple `NLTokenizer`, handles mixed Hindi and English) |
 | `opencode-plugin/index.js` | OpenCode server plugin: watches turn completion, feeds the hook |
 | `tts-relay.app` | One-file `.app` bundle launched via `open` by the OpenCode plugin and the hook's Background-domain fallback so speech runs in the GUI session |
 
 The hook detaches a worker and exits, so the agent is never blocked. State lives in
-`~/.claude/tts-state/`: `current.json` (who is speaking) and `queue/` (one file per waiting reply).
+`~/.claude/tts-state/`: `current.json` (who is speaking), `queue/` (one file per waiting reply),
+`history/` and `log`.
 
 The apps send different payloads. Claude Code and Grok Build include the reply text in `Stop`.
 Cursor includes it in `afterAgentResponse`; its `stop` only points at a transcript file, if any.
@@ -321,7 +375,10 @@ session title, reply text, plus any voice/rate options) and pipes it through the
 
 ## Troubleshooting
 
-- **Nothing is spoken:** check the reply has the marker, and run `tts status` to see if it is muted.
+- **Nothing is spoken:** run `tts log` to see why (no marker, muted, on a call, screen locked), then
+  `tts doctor`, which checks each app's hook.
+- **Held although you are not on a call:** some app is holding the microphone. `pmset -g assertions`
+  shows it. `TTS_HOLD=locked` turns call detection off.
 - **A new app behaves oddly:** `touch ~/.claude/tts-debug`, trigger a reply, then read
   `~/.claude/tts-state/last-input.<App>.json`. It holds the raw hook input, including reply text and, from Cursor, your email address.
   Delete `~/.claude/tts-debug` to stop capturing.
@@ -335,3 +392,6 @@ running app (server v2.6.7): a turn ending with the marker queues one summary an
 full. Sarvam Code is verified end to end in the CLI (v0.68.1), including the Background-domain
 relay path: a turn ending with the marker fires the Stop hook and speaks the summary in the
 Aqua session.
+
+History, replay, holding, `doctor` and the Sarvam voice pass the tests in `tests/` with faked audio,
+microphone and network.
